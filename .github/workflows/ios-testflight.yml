@@ -55,7 +55,7 @@ jobs:
           cat > Config/Local.xcconfig <<'EOF'
           HKR_BUNDLE_ID = ${{ inputs.bundle_id }}
           HKR_TEAM_ID = ${{ secrets.HKR_TEAM_ID }}
-          HKR_SWIFT_CONDITIONS =
+          HKR_SWIFT_CONDITIONS = HKR_HEALTH_RECORDS
           EOF
           sed -E 's/^(HKR_TEAM_ID = ).*/HKR_TEAM_ID = <redacted>/' Config/Local.xcconfig
 

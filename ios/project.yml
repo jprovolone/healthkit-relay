@@ -67,13 +67,14 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSHealthShareUsageDescription: Health Relay reads the Health data you allow and copies it to the server you set up, such as a computer at home, so you keep a copy of your history that you control.
         NSHealthUpdateUsageDescription: Health Relay reads Health data to copy it to your server, and leaves the data in Health as it is.
-        # Builds that read Health Records (HKR_HEALTH_RECORDS, see README.md) add:
-        # NSHealthClinicalHealthRecordsShareUsageDescription: Health Relay reads your health records and copies them to your own server.
+        # Health Records (FHIR) reading is enabled for this fork (HKR_HEALTH_RECORDS, see README.md).
+        NSHealthClinicalHealthRecordsShareUsageDescription: Health Relay reads your health records and copies them to your own server.
     entitlements:
       path: HealthKitRelay/HealthKitRelay.entitlements
       properties:
         com.apple.developer.healthkit: true
-        # Builds that read Health Records add: com.apple.developer.healthkit.access: [health-records]
+        # Clinical Health Records capability, enabled for this fork (see README.md).
+        com.apple.developer.healthkit.access: [health-records]
         com.apple.developer.healthkit.background-delivery: true
     settings:
       base:
