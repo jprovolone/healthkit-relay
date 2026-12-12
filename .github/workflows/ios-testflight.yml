@@ -1,0 +1,144 @@
+# Build the Health Relay iPhone app and publish it to TestFlight, on a GitHub-hosted macOS
+# runner, so no Mac is needed and the build keeps every entitlement (HealthKit included).
+#
+# Why this exists: sideloading tools re-sign the app with a provisioning profile they mint
+# themselves. HealthKit only survives that if the profile's App ID has the HealthKit
+# capability, and free personal teams cannot enable it at all. A TestFlight build is signed
+# for distribution, so every capability the App ID has is in the build.
+#
+# Before the first run, in App Store Connect:
+#   1. My Apps > + > New App: iOS, name Health Relay, bundle id com.jprovolone.healthkitrelay,
+#      any SKU. This is what the upload targets.
+#   2. TestFlight > Internal Testing > + > create a group and add your own Apple ID.
+#
+# Repo secrets required (same four as ios-ipa.yml):
+#   HKR_TEAM_ID, APPSTORE_KEY_ID, APPSTORE_ISSUER_ID, APPSTORE_PRIVATE_KEY
+
+name: iOS TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: Bundle identifier (must match the App Store Connect app record)
+        required: true
+        default: com.jprovolone.healthkitrelay
+      build_number:
+        description: Build number (CFBundleVersion); blank uses the run number
+        required: false
+        default: ""
+      marketing_version:
+        description: Marketing version (CFBundleShortVersionString); blank keeps the project value
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+
+      - name: Write Config/Local.xcconfig
+        run: |
+          cat > Config/Local.xcconfig <<'EOF'
+          HKR_BUNDLE_ID = ${{ inputs.bundle_id }}
+          HKR_TEAM_ID = ${{ secrets.HKR_TEAM_ID }}
+          HKR_SWIFT_CONDITIONS =
+          EOF
+          sed -E 's/^(HKR_TEAM_ID = ).*/HKR_TEAM_ID = <redacted>/' Config/Local.xcconfig
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      - name: Write the App Store Connect key
+        env:
+          APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+          APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$APPSTORE_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${APPSTORE_KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${APPSTORE_KEY_ID}.p8"
+
+      - name: Archive
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          IN_BUILD: ${{ inputs.build_number }}
+          IN_VERSION: ${{ inputs.marketing_version }}
+        run: |
+          mkdir -p build
+          # TestFlight needs a build number it has not seen for this version, so default to
+          # the run number instead of the 14 in project.yml.
+          build_number="${IN_BUILD:-$GITHUB_RUN_NUMBER}"
+          overrides=(CURRENT_PROJECT_VERSION="$build_number")
+          if [ -n "$IN_VERSION" ]; then overrides+=(MARKETING_VERSION="$IN_VERSION"); fi
+          echo "building version ${IN_VERSION:-project default} build $build_number"
+          xcodebuild archive -project HealthKitRelay.xcodeproj -scheme HealthKitRelay -configuration Release -destination 'generic/platform=iOS' -archivePath build/HealthKitRelay.xcarchive -allowProvisioningUpdates -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" "${overrides[@]}" > build/archive.log 2>&1 || { tail -120 build/archive.log; exit 1; }
+          grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' build/archive.log || true
+
+      - name: Export the .ipa
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.HKR_TEAM_ID }}
+        run: |
+          mkdir -p build/ipa
+          # app-store-connect is the current name for the distribution method; app-store is the
+          # older spelling. Try the current one first and fall back, so this keeps working
+          # whichever Xcode the runner image ships.
+          for METHOD in app-store-connect app-store; do
+            export METHOD
+            python3 -c "import os, plistlib; plistlib.dump({'method': os.environ['METHOD'], 'signingStyle': 'automatic', 'teamID': os.environ['TEAM_ID'], 'stripSwiftSymbols': True}, open('build/ExportOptions.plist', 'wb'))"
+            echo "== export with method $METHOD =="
+            if xcodebuild -exportArchive -archivePath build/HealthKitRelay.xcarchive -exportPath build/ipa -exportOptionsPlist build/ExportOptions.plist -allowProvisioningUpdates -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" > build/export.log 2>&1; then
+              echo "exported with $METHOD"
+              ls -l build/ipa
+              echo "METHOD=$METHOD" >> "$GITHUB_ENV"
+              break
+            fi
+            tail -40 build/export.log
+          done
+          grep -q 'METHOD=' "$GITHUB_ENV" || { echo 'no export method worked'; exit 1; }
+
+      - name: Upload to TestFlight
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          TEAM_ID: ${{ secrets.HKR_TEAM_ID }}
+        run: |
+          mkdir -p build/upload
+          # destination: upload hands the build to App Store Connect in the same step, using the
+          # API key. No altool and no Transporter needed.
+          python3 -c "import os, plistlib; plistlib.dump({'method': os.environ['METHOD'], 'destination': 'upload', 'signingStyle': 'automatic', 'teamID': os.environ['TEAM_ID'], 'uploadSymbols': True, 'manageAppVersionAndBuildNumber': False}, open('build/ExportOptions-upload.plist', 'wb'))"
+          xcodebuild -exportArchive -archivePath build/HealthKitRelay.xcarchive -exportPath build/upload -exportOptionsPlist build/ExportOptions-upload.plist -allowProvisioningUpdates -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" > build/upload.log 2>&1 || { tail -80 build/upload.log; echo; echo 'Upload failed. A missing app record in App Store Connect is the usual cause (My Apps > + > New App).'; exit 1; }
+          tail -20 build/upload.log
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: healthkit-relay-ipa
+          path: ios/build/ipa/*.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-testflight-logs
+          path: |
+            ios/build/archive.log
+            ios/build/export.log
+            ios/build/upload.log
+          retention-days: 7
