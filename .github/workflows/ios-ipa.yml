@@ -1,0 +1,106 @@
+# Build a signed .ipa of the Health Relay iPhone app on a GitHub-hosted macOS runner, so
+# no Mac is needed. Signing uses an App Store Connect team key (automatic signing).
+#
+# Repo secrets required:
+#   HKR_TEAM_ID           10-character Apple Developer Team ID
+#   APPSTORE_KEY_ID       App Store Connect API key ID
+#   APPSTORE_ISSUER_ID    App Store Connect API key issuer ID
+#   APPSTORE_PRIVATE_KEY  contents of the AuthKey_XXXX.p8 file
+#
+# The iPhone must be registered on the team (developer.apple.com > Devices) for the
+# development profile to include it.
+
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: Bundle identifier (automatic signing registers it)
+        required: true
+        default: com.jprovolone.healthkitrelay
+      export_method:
+        description: Export method
+        required: true
+        default: development
+        type: choice
+        options:
+          - development
+          - ad-hoc
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+
+      - name: Write Config/Local.xcconfig
+        run: |
+          cat > Config/Local.xcconfig <<'EOF'
+          HKR_BUNDLE_ID = ${{ inputs.bundle_id }}
+          HKR_TEAM_ID = ${{ secrets.HKR_TEAM_ID }}
+          HKR_SWIFT_CONDITIONS =
+          EOF
+          sed 's/^\(HKR_TEAM_ID = \).*/\1<redacted>/' Config/Local.xcconfig
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      - name: Write the App Store Connect key
+        env:
+          APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+          APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$APPSTORE_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${APPSTORE_KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${APPSTORE_KEY_ID}.p8"
+
+      - name: Archive
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+        run: |
+          mkdir -p build
+          xcodebuild archive -project HealthKitRelay.xcodeproj -scheme HealthKitRelay -configuration Release -destination 'generic/platform=iOS' -archivePath build/HealthKitRelay.xcarchive -allowProvisioningUpdates -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" > build/archive.log 2>&1 || { tail -120 build/archive.log; exit 1; }
+          grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' build/archive.log || true
+
+      - name: Export the .ipa
+        env:
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          METHOD: ${{ inputs.export_method }}
+          TEAM_ID: ${{ secrets.HKR_TEAM_ID }}
+        run: |
+          mkdir -p build/ipa
+          python3 -c "import os, plistlib; plistlib.dump({'method': os.environ['METHOD'], 'signingStyle': 'automatic', 'teamID': os.environ['TEAM_ID'], 'stripSwiftSymbols': True}, open('build/ExportOptions.plist', 'wb'))"
+          xcodebuild -exportArchive -archivePath build/HealthKitRelay.xcarchive -exportPath build/ipa -exportOptionsPlist build/ExportOptions.plist -allowProvisioningUpdates -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" > build/export.log 2>&1 || { tail -120 build/export.log; exit 1; }
+          ls -l build/ipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: healthkit-relay-ipa
+          path: ios/build/ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-logs
+          path: |
+            ios/build/archive.log
+            ios/build/export.log
+          retention-days: 7
